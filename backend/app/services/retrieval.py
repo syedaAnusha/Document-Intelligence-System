@@ -67,6 +67,27 @@ class RetrievalService:
                 ON document_chunks (source);
             """)
 
+            # ── Full-text search support (tsvector + GIN) ─────────────────
+            # Add a generated tsvector column for keyword / BM25-style search
+            cur.execute("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'document_chunks' AND column_name = 'tsv'
+                    ) THEN
+                        ALTER TABLE document_chunks
+                            ADD COLUMN tsv tsvector
+                            GENERATED ALWAYS AS (to_tsvector('english', content)) STORED;
+                    END IF;
+                END $$;
+            """)
+
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_chunks_tsv
+                ON document_chunks USING gin (tsv);
+            """)
+
     def add_documents(
         self,
         ids: List[str],
@@ -176,6 +197,119 @@ class RetrievalService:
             })
 
         return output
+
+    # ── Keyword / Full-Text Search ─────────────────────────────────────────
+
+    def keyword_search(
+        self,
+        query_text: str,
+        top_k: int = 5,
+        source_filter: Optional[str] = None,
+        document_id_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Full-text search using PostgreSQL tsvector + ts_rank.
+
+        Complements vector cosine search by catching exact keyword/number matches
+        that embedding models often miss.
+        """
+        conditions: List[str] = ["tsv @@ websearch_to_tsquery('english', %s)"]
+        params: List[Any] = [query_text]
+
+        if source_filter:
+            conditions.append("source = %s")
+            params.append(source_filter)
+        if document_id_filter:
+            conditions.append("document_id = %s")
+            params.append(document_id_filter)
+
+        where_clause = "WHERE " + " AND ".join(conditions)
+        params.append(top_k)
+
+        sql = f"""
+            SELECT
+                id,
+                document_id,
+                chunk_index,
+                content,
+                source,
+                ts_rank(tsv, websearch_to_tsquery('english', %s)) AS rank
+            FROM document_chunks
+            {where_clause}
+            ORDER BY rank DESC
+            LIMIT %s
+        """
+
+        # params order: rank query_text, WHERE query_text, [filters...], limit
+        rank_params: List[Any] = [query_text] + params
+
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, rank_params)
+            rows = cur.fetchall()
+
+        return [
+            {
+                "content": row["content"],
+                "metadata": {
+                    "document_id": row["document_id"],
+                    "chunk_index": row["chunk_index"],
+                    "source": row["source"],
+                },
+                "distance": 1.0 - min(float(row["rank"]), 1.0),  # convert rank→distance
+            }
+            for row in rows
+        ]
+
+    def get_neighbor_chunks(
+        self,
+        document_id: str,
+        chunk_indices: List[int],
+        window: int = 1,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch neighboring chunks (chunk_index ± window) for context expansion.
+        Returns chunks not already in the provided chunk_indices.
+        """
+        if not chunk_indices:
+            return []
+
+        # Build set of all indices we want (original ± window)
+        target_indices: set[int] = set()
+        for idx in chunk_indices:
+            for offset in range(-window, window + 1):
+                if idx + offset >= 0:
+                    target_indices.add(idx + offset)
+
+        # Remove indices we already have
+        new_indices = target_indices - set(chunk_indices)
+        if not new_indices:
+            return []
+
+        placeholders = ",".join(["%s"] * len(new_indices))
+        sql = f"""
+            SELECT id, document_id, chunk_index, content, source
+            FROM document_chunks
+            WHERE document_id = %s AND chunk_index IN ({placeholders})
+            ORDER BY chunk_index ASC
+        """
+        params: List[Any] = [document_id] + sorted(new_indices)
+
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+        return [
+            {
+                "content": row["content"],
+                "metadata": {
+                    "document_id": row["document_id"],
+                    "chunk_index": row["chunk_index"],
+                    "source": row["source"],
+                },
+                "distance": 0.99,  # neighbor, not directly retrieved
+            }
+            for row in rows
+        ]
 
     def close(self) -> None:
         """Close the database connection."""

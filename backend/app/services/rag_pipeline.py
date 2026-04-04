@@ -8,9 +8,29 @@ from typing import Any, Dict, Generator, List, Optional
 from uuid import uuid4
 
 import httpx
+import nltk
+from nltk.tokenize import sent_tokenize
+
+# Ensure punkt_tab data is available (downloaded once, cached locally)
+nltk.download("punkt_tab", quiet=True)
 
 from app.services.embeddings import EmbeddingService
 from app.services.retrieval import RetrievalService
+
+# ── Negation keywords used by _detect_negation ──────────────────────────────
+_NEGATION_WORDS = {
+    "not", "no", "never", "neither", "nor", "without", "don't", "doesn't",
+    "didn't", "isn't", "aren't", "wasn't", "weren't", "won't", "wouldn't",
+    "shouldn't", "couldn't", "cannot", "can't", "hasn't", "haven't", "hadn't",
+    "exclude", "excluding", "except", "lack", "lacking", "absent", "missing",
+}
+
+# ── Comparison keywords used by _detect_comparison_intent ───────────────────
+_COMPARISON_WORDS = {
+    "compare", "comparison", "contrast", "differ", "difference", "differences",
+    "versus", "vs", "vs.", "distinguish", "relative", "similarities",
+    "similarity", "between", "both",
+}
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
@@ -30,7 +50,7 @@ class RAGPipeline:
     def __init__(
         self,
         max_chunk_words: int = 200,
-        top_k: int = 5,
+        top_k: int = 8,
         embedding_model: str = "sentence-transformers/all-mpnet-base-v2",
         database_url: str | None = None,
     ) -> None:
@@ -65,21 +85,30 @@ class RAGPipeline:
     # ── Semantic Chunking ──────────────────────────────────────────────────
 
     def _split_into_sentences(self, text: str) -> List[str]:
-        """Split text into sentences using regex. Handles abbreviations reasonably."""
-        # Split on sentence-ending punctuation followed by whitespace/newline
-        raw = re.split(r'(?<=[.!?])\s+|\n{2,}', text)
+        """Split text into sentences using NLTK's Punkt tokenizer.
+
+        Handles abbreviations (Dr., U.S., e.g.) and decimal numbers correctly.
+        Falls back to newline splitting for segments that are still very long.
+        """
+        # Split on double-newlines first to respect paragraph breaks
+        paragraphs = re.split(r"\n{2,}", text)
         sentences: List[str] = []
-        for s in raw:
-            s = s.strip()
-            if s:
-                # If a "sentence" is still very long (>100 words), split on newlines too
-                if len(s.split()) > 100:
-                    for sub in s.split('\n'):
+        for para in paragraphs:
+            para = para.strip()
+            if not para:
+                continue
+            for sent in sent_tokenize(para):
+                sent = sent.strip()
+                if not sent:
+                    continue
+                # If a "sentence" is still very long (>100 words), split on newlines
+                if len(sent.split()) > 100:
+                    for sub in sent.split("\n"):
                         sub = sub.strip()
                         if sub:
                             sentences.append(sub)
                 else:
-                    sentences.append(s)
+                    sentences.append(sent)
         return sentences
 
     def split_text_into_chunks(
@@ -178,6 +207,73 @@ class RAGPipeline:
             "source": source or "unknown",
         }
 
+    # ── Multi-Query Generation ─────────────────────────────────────────────
+
+    @staticmethod
+    def _detect_negation(query: str) -> bool:
+        """Return True if the query contains negation words."""
+        tokens = set(re.findall(r"[a-z']+", query.lower()))
+        return bool(tokens & _NEGATION_WORDS)
+
+    def _generate_query_variations(self, query: str, n: int = 3) -> List[str]:
+        """
+        Use Groq LLM to generate N rephrased versions of the user's query.
+        This improves retrieval recall — different phrasings catch different chunks.
+        """
+        if not self.groq_api_key:
+            return [query]
+
+        try:
+            # If the query has negation, instruct the LLM to preserve the negation sense
+            negation_hint = ""
+            if self._detect_negation(query):
+                negation_hint = (
+                    "\nIMPORTANT: The question contains negation. "
+                    "Make sure at least one variation explicitly preserves the negative sense "
+                    "(e.g. 'what is excluded', 'which items are NOT covered'). "
+                    "Also include one variation that asks for the POSITIVE side "
+                    "(e.g. 'what IS included') so both matching and contrasting passages are retrieved."
+                )
+
+            response = httpx.post(
+                GROQ_API_URL,
+                headers={
+                    "Authorization": f"Bearer {self.groq_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.groq_model,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"Generate {n} alternative phrasings of the user's question. "
+                                "Each should approach the topic from a different angle. "
+                                "Return ONLY the questions, one per line, numbered. "
+                                "Do not include the original question."
+                                f"{negation_hint}"
+                            ),
+                        },
+                        {"role": "user", "content": query},
+                    ],
+                    "temperature": 0.7,
+                    "max_tokens": 200,
+                },
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            text = response.json()["choices"][0]["message"]["content"].strip()
+
+            # Parse numbered lines like "1. ..." or "1) ..."
+            variations: List[str] = []
+            for line in text.split("\n"):
+                line = re.sub(r"^\d+[\.\)]\s*", "", line.strip())
+                if line and len(line) > 10:
+                    variations.append(line)
+            return variations[:n]
+        except Exception:
+            return []
+
     # ── Retrieval ──────────────────────────────────────────────────────────
 
     def retrieve_relevant_chunks(
@@ -188,61 +284,155 @@ class RAGPipeline:
         document_id_filter: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieve relevant chunks from PostgreSQL using pgvector cosine similarity.
+        Multi-query retrieval using pgvector cosine similarity.
 
         Steps:
-        1. Clean and embed the user query.
-        2. Execute pgvector cosine distance query (<=>) with optional metadata filters.
-        3. Re-order results by chunk_index within each document to preserve context.
+        1. Generate query variations via Groq LLM.
+        2. Embed original query + all variations.
+        3. Run pgvector cosine search for each embedding.
+        4. Merge & deduplicate results, keeping best distance per chunk.
+        5. Take top_k best results, re-ordered by chunk_index.
         """
         cleaned_query = self.load_and_clean_text(query)
         if not cleaned_query:
             raise ValueError("Query cannot be empty")
 
-        # Step 1: embed the query into 768-dim vector
-        query_embedding = self.embedding_service.generate_embeddings([cleaned_query])[0]
+        k = top_k or self.top_k
 
-        # Step 2: pgvector cosine similarity search with optional filters
-        candidates = self.retrieval_service.query(
-            query_embedding=query_embedding,
-            top_k=top_k or self.top_k,
-            source_filter=source_filter,
-            document_id_filter=document_id_filter,
-        )
+        # Step 1: generate alternative phrasings
+        variations = self._generate_query_variations(cleaned_query, n=3)
+        all_queries = [cleaned_query] + variations
 
-        if not candidates:
+        # Step 2: embed all queries at once (batch)
+        all_embeddings = self.embedding_service.generate_embeddings(all_queries)
+
+        # Step 3: run search for each query, collecting results
+        seen: Dict[str, Dict[str, Any]] = {}  # chunk_id → best result
+
+        for embedding in all_embeddings:
+            candidates = self.retrieval_service.query(
+                query_embedding=embedding,
+                top_k=k,
+                source_filter=source_filter,
+                document_id_filter=document_id_filter,
+            )
+            for c in candidates:
+                chunk_id = c.get("metadata", {}).get("document_id", "") + "-" + str(c.get("metadata", {}).get("chunk_index", 0))
+                # Keep the result with the smallest distance (most similar)
+                if chunk_id not in seen or c.get("distance", 1.0) < seen[chunk_id].get("distance", 1.0):
+                    seen[chunk_id] = c
+
+        # Step 3b: keyword / full-text search for exact matches (numbers, acronyms)
+        try:
+            kw_results = self.retrieval_service.keyword_search(
+                query_text=cleaned_query,
+                top_k=k,
+                source_filter=source_filter,
+                document_id_filter=document_id_filter,
+            )
+            for c in kw_results:
+                chunk_id = c.get("metadata", {}).get("document_id", "") + "-" + str(c.get("metadata", {}).get("chunk_index", 0))
+                if chunk_id not in seen or c.get("distance", 1.0) < seen[chunk_id].get("distance", 1.0):
+                    seen[chunk_id] = c
+        except Exception:
+            pass  # full-text column may not exist on older tables; degrade gracefully
+
+        if not seen:
             return []
 
-        # Step 3: re-order by document_id then chunk_index to maintain document flow
-        candidates.sort(
+        # Step 4: rank merged results by distance, take top_k
+        merged = sorted(seen.values(), key=lambda c: c.get("distance", 1.0))[:k]
+
+        # Step 5: context window expansion — fetch neighbor chunks (±1)
+        # Groups retrieved chunks by document_id to fetch neighbors per document
+        from collections import defaultdict
+        doc_chunks: Dict[str, List[int]] = defaultdict(list)
+        for c in merged:
+            doc_id = c.get("metadata", {}).get("document_id", "")
+            chunk_idx = c.get("metadata", {}).get("chunk_index", 0)
+            doc_chunks[doc_id].append(chunk_idx)
+
+        # Fetch neighbors and add to seen (dedup by chunk_id)
+        for doc_id, indices in doc_chunks.items():
+            neighbors = self.retrieval_service.get_neighbor_chunks(
+                document_id=doc_id,
+                chunk_indices=indices,
+                window=1,
+            )
+            for n in neighbors:
+                nid = n.get("metadata", {}).get("document_id", "") + "-" + str(n.get("metadata", {}).get("chunk_index", 0))
+                if nid not in seen:
+                    seen[nid] = n
+
+        # Step 6: re-rank all (original + neighbors), take final top_k
+        final = sorted(seen.values(), key=lambda c: c.get("distance", 1.0))[:k]
+
+        # Step 7: re-order by document position for coherent context
+        final.sort(
             key=lambda c: (
                 c.get("metadata", {}).get("document_id", ""),
                 c.get("metadata", {}).get("chunk_index", 0),
             )
         )
 
-        return candidates
+        return final
 
     # ── Context Formatting ─────────────────────────────────────────────────
 
     def _format_context(self, chunks: List[Dict[str, Any]]) -> str:
-        """Format retrieved chunks as numbered passages for the LLM prompt."""
+        """Format retrieved chunks as numbered passages with source labels."""
         parts: List[str] = []
         for i, chunk in enumerate(chunks, 1):
-            parts.append(f"[Passage {i}]\n{chunk['content']}")
+            source = chunk.get("metadata", {}).get("source", "unknown")
+            parts.append(f"[Passage {i} — {source}]\n{chunk['content']}")
         return "\n\n".join(parts)
 
-    def _build_messages(self, query: str, context: str) -> List[Dict[str, str]]:
+    @staticmethod
+    def _detect_comparison_intent(query: str) -> bool:
+        """Return True if the query asks for a comparison across documents."""
+        tokens = set(re.findall(r"[a-z.]+", query.lower()))
+        return bool(tokens & _COMPARISON_WORDS)
+
+    def _build_messages(self, query: str, context: str, chunks: List[Dict[str, Any]] | None = None) -> List[Dict[str, str]]:
         """Build the chat messages for Groq API."""
-        system_msg = (
-            "You are a concise document analyst. Rules:\n"
-            "- Answer ONLY from the provided passages.\n"
-            "- Be direct. Do not repeat yourself or restate the source of information.\n"
-            "- Vary your language — avoid using the same phrase more than once.\n"
-            "- Use bullet points or numbered lists for multiple items.\n"
-            "- If the answer is not in the passages, say so briefly.\n"
-            "- Do not add filler phrases like 'it is worth noting' or 'it is important to mention'."
-        )
+        is_comparison = self._detect_comparison_intent(query)
+        is_negation = self._detect_negation(query)
+
+        rules = [
+            "You are a concise document analyst. Rules:",
+            "- Answer ONLY from the provided passages.",
+            "- Be direct. Do not repeat yourself or restate the source of information.",
+            "- Vary your language — avoid using the same phrase more than once.",
+            "- Use bullet points or numbered lists for multiple items.",
+            "- When presenting tabular or structured data, format it as a Markdown table.",
+            "- If the answer is not in the passages, say so briefly.",
+            "- Do not add filler phrases like 'it is worth noting' or 'it is important to mention'.",
+        ]
+
+        if is_comparison:
+            # Determine unique source names for the comparison prompt
+            sources: List[str] = []
+            if chunks:
+                seen_srcs: set[str] = set()
+                for c in chunks:
+                    src = c.get("metadata", {}).get("source", "unknown")
+                    if src not in seen_srcs:
+                        seen_srcs.add(src)
+                        sources.append(src)
+            rules.append(
+                "- The user is asking for a COMPARISON. Group your answer by source document. "
+                "Clearly label which facts come from which source"
+                + (f" ({', '.join(sources)})" if sources else "")
+                + "."
+            )
+
+        if is_negation:
+            rules.append(
+                "- The question involves negation. Pay close attention to what is explicitly "
+                "stated as NOT included, excluded, or absent."
+            )
+
+        system_msg = "\n".join(rules)
         user_msg = (
             f"Passages:\n\n{context}\n\n"
             f"Question: {query}"
@@ -263,7 +453,7 @@ class RAGPipeline:
             return "GROQ_API_KEY is not configured. Please set it as an environment variable."
 
         context = self._format_context(retrieved_chunks)
-        messages = self._build_messages(query, context)
+        messages = self._build_messages(query, context, chunks=retrieved_chunks)
 
         try:
             response = httpx.post(
@@ -302,7 +492,7 @@ class RAGPipeline:
             return
 
         context = self._format_context(retrieved_chunks)
-        messages = self._build_messages(query, context)
+        messages = self._build_messages(query, context, chunks=retrieved_chunks)
 
         try:
             with httpx.stream(
