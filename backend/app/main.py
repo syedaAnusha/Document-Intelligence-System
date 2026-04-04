@@ -15,10 +15,14 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Loading ML models...")
-    get_rag_pipeline()
-    logger.info("ML models loaded.")
+    # Startup: load embedding model and initialize PostgreSQL connection
+    logger.info("Loading embedding model and connecting to PostgreSQL...")
+    pipeline = get_rag_pipeline()
+    logger.info("Embedding model loaded. PostgreSQL connected. Groq API ready.")
     yield
+    # Shutdown: close the database connection cleanly
+    logger.info("Shutting down — closing DB connection...")
+    pipeline.retrieval_service.close()
 
 
 app = FastAPI(title="Document Intelligence API", version="1.0.0", lifespan=lifespan)
