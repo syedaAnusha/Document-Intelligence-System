@@ -4,22 +4,9 @@ An AI-powered Retrieval-Augmented Generation (RAG) system that lets you upload d
 
 ## Demo
 
-<!-- Replace the link below with your demo video -->
+> 🎥 **Demo video** — A walkthrough of the full upload → query → answer workflow.
 
-> 🎥 **Demo video coming soon** — A walkthrough of the full upload → query → answer workflow.
-
-<!--
-To embed a video, replace this section with one of the following:
-
-GitHub-hosted video (drag & drop into the README editor):
-https://github.com/user-attachments/assets/your-video-id
-
-YouTube link:
-[![Demo Video](https://img.youtube.com/vi/YOUR_VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=YOUR_VIDEO_ID)
-
-Direct MP4 link:
-https://github.com/syedaAnusha/Document-Intelligence-System/assets/your-video.mp4
--->
+https://github.com/user-attachments/assets/d77b63eb-e38b-4f0c-a920-d5667f1dfeab
 
 ## Features
 
