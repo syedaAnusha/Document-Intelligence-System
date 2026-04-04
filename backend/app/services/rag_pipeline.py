@@ -235,15 +235,17 @@ class RAGPipeline:
     def _build_messages(self, query: str, context: str) -> List[Dict[str, str]]:
         """Build the chat messages for Groq API."""
         system_msg = (
-            "You are an expert document analyst. Answer the user's question based ONLY on "
-            "the provided document passages. Be precise, thorough, and well-structured. "
-            "If the answer is not in the passages, say so clearly. "
-            "Do not make up information."
+            "You are a concise document analyst. Rules:\n"
+            "- Answer ONLY from the provided passages.\n"
+            "- Be direct. Do not repeat yourself or restate the source of information.\n"
+            "- Vary your language — avoid using the same phrase more than once.\n"
+            "- Use bullet points or numbered lists for multiple items.\n"
+            "- If the answer is not in the passages, say so briefly.\n"
+            "- Do not add filler phrases like 'it is worth noting' or 'it is important to mention'."
         )
         user_msg = (
-            f"Document Passages:\n\n{context}\n\n"
-            f"Question: {query}\n\n"
-            f"Provide a detailed, well-structured answer based on the passages above."
+            f"Passages:\n\n{context}\n\n"
+            f"Question: {query}"
         )
         return [
             {"role": "system", "content": system_msg},
@@ -273,8 +275,9 @@ class RAGPipeline:
                 json={
                     "model": self.groq_model,
                     "messages": messages,
-                    "temperature": 0.2,
+                    "temperature": 0.3,
                     "max_tokens": 1024,
+                    "frequency_penalty": 0.6,
                 },
                 timeout=30.0,
             )
@@ -312,8 +315,9 @@ class RAGPipeline:
                 json={
                     "model": self.groq_model,
                     "messages": messages,
-                    "temperature": 0.2,
+                    "temperature": 0.3,
                     "max_tokens": 1024,
+                    "frequency_penalty": 0.6,
                     "stream": True,
                 },
                 timeout=30.0,

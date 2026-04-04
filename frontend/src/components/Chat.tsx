@@ -1,13 +1,18 @@
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { Send } from "lucide-react";
 import { useChat } from "../hooks/useChat";
+import { MarkdownMessage } from "./MarkdownMessage";
 
 interface ChatProps {
   isEnabled: boolean;
+  children: ReactNode;
 }
 
-export function Chat({ isEnabled }: ChatProps) {
+export function Chat({ isEnabled, children }: ChatProps) {
   const { question, setQuestion, messages, isLoading, sendQuestion, endRef } =
     useChat(isEnabled);
+
+  const hasMessages = messages.length > 0 || isLoading;
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -15,64 +20,70 @@ export function Chat({ isEnabled }: ChatProps) {
   }
 
   return (
-    <section className="flex flex-col rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
-      <h2 className="border-b border-gray-200 p-4 text-lg font-semibold text-gray-900 dark:border-gray-700 dark:text-gray-100">
-        Ask a Question
-      </h2>
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Show welcome content when no conversation, otherwise show messages */}
+      {hasMessages ? (
+        <div className="flex-1 overflow-y-auto px-6 py-4">
+          <div className="mx-auto flex max-w-3xl flex-col gap-3">
+            {messages.map((message) => (
+              <div
+                key={message.id}
+                className={`rounded-lg px-4 py-2.5 text-sm leading-relaxed ${
+                  message.role === "user"
+                    ? "ml-auto max-w-[80%] bg-violet-600 text-white"
+                    : "mr-auto max-w-[90%] bg-[#1a1f2e] text-gray-200"
+                }`}
+              >
+                {message.role === "assistant" ? (
+                  <MarkdownMessage content={message.content} />
+                ) : (
+                  message.content
+                )}
+              </div>
+            ))}
 
-      <div className="flex h-[360px] flex-1 flex-col gap-3 overflow-y-auto p-4">
-        {messages.length === 0 && (
-          <p className="m-auto text-sm text-gray-400 dark:text-gray-500">
-            {isEnabled
-              ? "Ask a question about your uploaded document."
-              : "Upload a document first to start chatting."}
-          </p>
-        )}
+            {isLoading && (
+              <div className="mr-auto flex items-center gap-1.5 rounded-lg bg-[#1a1f2e] px-4 py-2.5">
+                <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:0ms]" />
+                <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:150ms]" />
+                <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:300ms]" />
+              </div>
+            )}
 
-        {messages.map((message) => (
-          <div
-            key={message.id}
-            className={`max-w-[80%] rounded-lg px-4 py-2.5 text-sm leading-relaxed ${
-              message.role === "user"
-                ? "self-end bg-violet-600 text-white"
-                : "self-start bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200"
-            }`}
-          >
-            {message.content}
+            <div ref={endRef} />
           </div>
-        ))}
+        </div>
+      ) : (
+        <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
+          {children}
+        </div>
+      )}
 
-        {isLoading && (
-          <div className="flex items-center gap-1.5 self-start rounded-lg bg-gray-100 px-4 py-2.5 dark:bg-gray-700">
-            <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:0ms]" />
-            <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:150ms]" />
-            <span className="h-2 w-2 animate-bounce rounded-full bg-gray-400 [animation-delay:300ms]" />
-          </div>
-        )}
-
-        <div ref={endRef} />
-      </div>
-
+      {/* Input bar — always pinned at bottom */}
       <form
         onSubmit={handleSubmit}
-        className="flex gap-2 border-t border-gray-200 p-4 dark:border-gray-700"
+        className="flex shrink-0 items-center gap-3 border-t border-gray-800 px-6 py-4"
       >
         <input
           type="text"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
-          placeholder="Ask something about your document..."
+          placeholder={
+            isEnabled
+              ? "Ask something about your document..."
+              : "Upload documents first to ask questions"
+          }
           disabled={!isEnabled || isLoading}
-          className="flex-1 rounded-lg border border-gray-300 bg-transparent px-3 py-2 text-sm outline-none transition-colors placeholder:text-gray-400 focus:border-violet-500 disabled:opacity-50 dark:border-gray-600 dark:placeholder:text-gray-500"
+          className="min-w-0 flex-1 rounded-lg border border-gray-700 bg-[#1a1f2e] px-4 py-2.5 text-sm text-white outline-none transition-colors placeholder:text-gray-500 focus:border-violet-500 disabled:opacity-50"
         />
         <button
           type="submit"
           disabled={!isEnabled || isLoading || !question.trim()}
-          className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-violet-600 text-white transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {isLoading ? "Thinking..." : "Send"}
+          <Send className="h-4 w-4" />
         </button>
       </form>
-    </section>
+    </div>
   );
 }
