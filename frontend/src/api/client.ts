@@ -45,6 +45,7 @@ export async function uploadDocument(file: File): Promise<UploadResponse> {
   try {
     const response = await api.post<UploadResponse>("/upload", formData, {
       headers: { "Content-Type": "multipart/form-data" },
+      timeout: 600000,
     });
     return response.data;
   } catch (error) {
